@@ -99,7 +99,7 @@ class GeedarApp:
         "status": ["demand.status", "demand_status", "status"],
         "station_id": ["station.primary_key", "station.id", "station_id"],
         "station_code": ["station.code", "station_code", "id", "code",
-            "stcode"],
+            "stcode", "site_id", "siteid"],
         "station_name": ["station.name", "station_name", "name", "station",
             "site"],
         "lat": ["station.lat", "lat", "latitude"],
