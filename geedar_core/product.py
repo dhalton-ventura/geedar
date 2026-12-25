@@ -348,7 +348,28 @@ class Product:
         props = first_img.toDictionary(
             first_img.propertyNames()).remove(["system:footprint"], True)
         proj = first_img.select(product.scale_ref_band).projection()
-        band_names = first_img.bandNames()
+
+        # Homogenize band selection and order across tiles before reducing,
+        # preventing GEE errors when overlapping tiles (e.g. Sentinel-2 across
+        # UTM zones or processing baselines) have reordered or extra bands.
+        def _intersect_bands(img, acc):
+            img_bands = ee.Image(img).bandNames()
+            return ee.List(acc).filter(ee.Filter.inList("item", img_bands))
+
+        if product.band_list and (product.scaling_factor and product.offset):
+            band_names = ee.List(product.band_list)
+        elif product.band_list:
+            band_names = ee.List(
+                local_coll.iterate(_intersect_bands, ee.List(product.band_list))
+            )
+        else:
+            band_names = ee.List(
+                local_coll.iterate(_intersect_bands, first_img.bandNames())
+            )
+
+        local_coll = local_coll.map(
+            lambda img: ee.Image(img).select(band_names)
+        )
         mosaic = ee.Image(local_coll.reduce(ee.Reducer.median()).set(
             props)).set(
             "img_date", img_date,

@@ -265,6 +265,126 @@ class TestProductMissionEndDate(unittest.TestCase):
             self.assertTrue(p312._optimized)
             self.assertEqual(p312.original_collection.filter_bounds_calls, 0)
 
+    def test_mosaic_by_date_homogenizes_band_order(self):
+        cats = _make_catalogs()
+        p_no_scale = cats["product_catalog"][201].new()
+        p_with_scale = cats["product_catalog"][314].new()
+        p_with_scale.scaling_factor = [1, 1, 1, 1]
+        p_with_scale.offset = [0, 0, 0, 0]
+
+        class _FakeEEList:
+            def __init__(self, items):
+                self.items = list(items.items if isinstance(items, _FakeEEList) else items)
+
+            def filter(self, flt):
+                allowed = set(flt["allowed"])
+                return _FakeEEList([x for x in self.items if x in allowed])
+
+        class _FakeEEImg:
+            def __init__(self, bands):
+                self.bands = list(bands)
+                self.selected = None
+                self.renamed = None
+
+            def bandNames(self):
+                return _FakeEEList(self.bands)
+
+            def propertyNames(self):
+                return []
+
+            def toDictionary(self, names):
+                class _D:
+                    def remove(self_d, keys, ignore):
+                        return {}
+                return _D()
+
+            def select(self, bands):
+                self.selected = bands.items if isinstance(bands, _FakeEEList) else bands
+                return self
+
+            def projection(self):
+                return "proj"
+
+            def set(self, *args, **kwargs):
+                return self
+
+            def setDefaultProjection(self, proj):
+                return self
+
+            def rename(self, bands):
+                self.renamed = bands.items if isinstance(bands, _FakeEEList) else bands
+                return self
+
+        class _FakeLocalColl:
+            def __init__(self, imgs):
+                self.imgs = imgs
+                self.selected_lists = []
+
+            def filter(self, flt):
+                return self
+
+            def first(self):
+                return self.imgs[0]
+
+            def iterate(self, fn, acc):
+                for im in self.imgs:
+                    acc = fn(im, acc)
+                return acc
+
+            def map(self, fn):
+                for im in self.imgs:
+                    fn(im)
+                    self.selected_lists.append(im.selected)
+                return self
+
+            def reduce(self, reducer):
+                return _FakeEEImg([])
+
+        class _FakeEEString:
+            def __init__(self, s):
+                self.s = s
+
+            def slice(self, a, b):
+                return self.s[a:b]
+
+        class _FakeEEDate:
+            def __init__(self, d):
+                self.d = d
+
+            def advance(self, n, unit):
+                return self.d
+
+        with (
+            mock.patch("geedar_core.product.ee.String", side_effect=_FakeEEString),
+            mock.patch("geedar_core.product.ee.Date", side_effect=_FakeEEDate),
+            mock.patch("geedar_core.product.ee.Filter.date", return_value="df"),
+            mock.patch(
+                "geedar_core.product.ee.Filter.inList",
+                side_effect=lambda k, lst: {"allowed": lst.items if isinstance(lst, _FakeEEList) else lst},
+            ),
+            mock.patch("geedar_core.product.ee.List", side_effect=_FakeEEList),
+            mock.patch("geedar_core.product.ee.Image", side_effect=lambda x: x),
+            mock.patch("geedar_core.product.ee.Reducer.median", return_value="med"),
+        ):
+            # Case 1: no scaling_factor/offset -> intersect images in product.band_list order
+            coll1 = _FakeLocalColl([
+                _FakeEEImg(["EXTRA1", "SR_B5", "SR_B2", "SR_B4", "SR_B3"]),
+                _FakeEEImg(["SR_B3", "SR_B4", "SR_B2", "EXTRA2"]),
+            ])
+            res1 = p_no_scale._mosaic_by_date("2017-04-29 11:05", coll1)
+            expected_intersect = ["SR_B2", "SR_B3", "SR_B4"]
+            self.assertEqual(coll1.selected_lists, [expected_intersect, expected_intersect])
+            self.assertEqual(res1.renamed, expected_intersect)
+
+            # Case 2: scaling_factor & offset set -> exact product.band_list order
+            coll2 = _FakeLocalColl([
+                _FakeEEImg(["SR_B5", "SR_B2", "SR_B4", "SR_B3"]),
+                _FakeEEImg(["SR_B3", "SR_B4", "SR_B2", "SR_B5"]),
+            ])
+            res2 = p_with_scale._mosaic_by_date("2017-04-29 11:05", coll2)
+            self.assertEqual(coll2.selected_lists, [p_with_scale.band_list, p_with_scale.band_list])
+            self.assertEqual(res2.renamed, p_with_scale.band_list)
+
 
 class TestDemandLazyInitAndDedup(unittest.TestCase):
     def _make_station(self):
