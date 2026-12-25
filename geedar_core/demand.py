@@ -127,7 +127,8 @@ class Demand:
             local_algo=None, start_date=None, end_date=None, date_list=None,
             clip=False, cloud_algo_options=None, local_algo_options=None,
             save_to=None, auto_save=False, demand_id=None, source_id=None,
-            data_status=None, reload_data=None, silent_load=False):
+            data_status=None, reload_data=None, silent_load=False,
+            lazy_init=False):
 
         if type(virtual_station).__name__ != "VirtualStation":
             raise TypeError("'virtual_station' must be an instance of "
@@ -156,6 +157,8 @@ class Demand:
                 raise TypeError("'reload_data' must be True or False.")
         if not isinstance(silent_load, bool):
             raise TypeError("'silent_load' must be True or False.")
+        if not isinstance(lazy_init, bool):
+            raise TypeError("'lazy_init' must be True or False.")
 
         # If the reducer will return a list, then update cloud_algo to also
         # return coordinate values.
@@ -217,14 +220,14 @@ class Demand:
                 raise TypeError("'data_status' must be an int.")
         self._data_status = data_status
 
-        # Set preliminary date attributes. They may change after data
-        # reloading or collection optimization.
-        tmp_product = product.new()
-        tmp_product.optimize_collection(virtual_station, start_date, end_date,
-                date_list, clip)
-        self._start_date = tmp_product.start_date
-        self._end_date = tmp_product.end_date
-        self._date_list = tmp_product.date_list
+        # Store initial date parameters without triggering GEE calls yet.
+        self._start_date = start_date
+        self._end_date = end_date
+        self._date_list = list(date_list) if date_list is not None else []
+        self._result_bands = []
+        self._n_image_groups = 0
+        self._group_size = 0
+        self._current_image_group = 1
 
         # Reload preexisting data?
         if reload_data is None:
@@ -233,8 +236,23 @@ class Demand:
             if save_type == "csv":
                 if os.path.isfile(save_to):
                     reload_data = True
+        self._reload_data_on_init = reload_data
+        self._prepared = False
+        if not lazy_init:
+            self._prepare()
+
+    def _prepare(self):
         data_reloaded = False
-        if reload_data:
+        if self._reload_data_on_init:
+            # Set preliminary date attributes before checking reloaded data.
+            tmp_product = self._product.new()
+            tmp_product.optimize_collection(
+                self._virtual_station, self._start_date, self._end_date,
+                self._date_list, self._clip)
+            self._start_date = tmp_product.start_date
+            self._end_date = tmp_product.end_date
+            self._date_list = tmp_product.date_list
+            self._prepared = True
             # Load previous data into '_time_series'. After the loading, the
             # demand is reset by updating the start and end dates,
             # optimizing the image collection and defining image groups.
@@ -242,11 +260,13 @@ class Demand:
 
         if not data_reloaded:
             # If no reloading was done, then demand preparation is completed
-            # now by optimizing (filtering) the image collection.
-            # The following attributes are set or updated:
-            #   _product; _start_date; _end_date; _date_list; _result_bands;
-            #   _n_image_groups; _group_size; _current_image_group.
+            # now by optimizing (filtering) the image collection once.
             self._reset()
+        self._prepared = True
+
+    def _ensure_prepared(self):
+        if not getattr(self, "_prepared", True):
+            self._prepare()
 
     @property
     def product(self):
@@ -338,6 +358,7 @@ class Demand:
         #_group_size
         #_current_image_group
         self._group_images()
+        self._prepared = True
 
     # Checks if the connection to the database is working and if there is
     # coherence between this demand's composition (demand id, product,
@@ -493,13 +514,21 @@ class Demand:
 
     # Define the grouping of images for stepwise processing.
     def _group_images(self):
-        aoi = self._virtual_station.aoi
         product = self._product
-        n_bands = len(product.band_list)
         n_dates = len(product.available_dates)
-        n_pixels_aoi = aoi.area().getInfo() / math.pow(product.rough_scale, 2)
-        n_sim_imgs = max(1, min(_MAX_SIM_IMAGES,
-            math.floor(_MAX_PROC_PIXELS / (n_pixels_aoi * n_bands))))
+        if n_dates == 0:
+            self._n_image_groups = 0
+            self._group_size = 0
+            self._current_image_group = 1
+            return
+        n_bands = len(product.band_list)
+        n_pixels_aoi = self._virtual_station.get_aoi_area() / math.pow(
+            product.rough_scale, 2)
+        if n_pixels_aoi <= 0 or n_bands <= 0:
+            n_sim_imgs = _MAX_SIM_IMAGES
+        else:
+            n_sim_imgs = max(1, min(_MAX_SIM_IMAGES,
+                math.floor(_MAX_PROC_PIXELS / (n_pixels_aoi * n_bands))))
         n_groups = math.ceil(n_dates / n_sim_imgs)
         self._n_image_groups = n_groups
         self._group_size = n_sim_imgs
@@ -1506,6 +1535,7 @@ class Demand:
 
         """
 
+        self._ensure_prepared()
         cur_group = self._current_image_group
         n_groups = self._n_image_groups
 
@@ -1593,6 +1623,7 @@ class Demand:
 
         """
 
+        self._ensure_prepared()
         n_groups = self._n_image_groups
 
         # Applies the reducer (and donwload the series).

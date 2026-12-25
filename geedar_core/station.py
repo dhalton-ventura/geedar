@@ -41,7 +41,7 @@ class VirtualStation:
     """
 
     def __init__(self, aoi, station_code, station_name=None,
-            lat=None, long=None):
+            lat=None, long=None, aoi_area=None):
 
         # Set/check the code.
         self.update_code(station_code)
@@ -54,7 +54,15 @@ class VirtualStation:
         self.station_name = station_name
 
         # Set/check the area of interest.
+        self._aoi_area = None
         self.update_aoi(aoi)
+        if aoi_area is not None:
+            if not isinstance(aoi_area, (int, float)) or isinstance(
+                    aoi_area, bool):
+                raise TypeError("'aoi_area' must be numeric.")
+            if aoi_area < 0:
+                raise ValueError("'aoi_area' must be non-negative.")
+            self._aoi_area = float(aoi_area)
 
         # Check lat/long. If not provided, get the geometry center.
 
@@ -118,6 +126,17 @@ class VirtualStation:
             self._aoi = aoi.geometry()
         else:
             self._aoi = aoi
+        self._aoi_area = None
+
+    def get_aoi_area(self):
+        """
+        Returns the area of the station's area of interest in square meters,
+        caching the value locally to avoid repeated Earth Engine calls.
+
+        """
+        if getattr(self, "_aoi_area", None) is None:
+            self._aoi_area = float(self._aoi.area().getInfo())
+        return self._aoi_area
 
     # Updates the station code:
     def update_code(self, station_code):

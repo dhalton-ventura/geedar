@@ -250,11 +250,30 @@ class Product:
                     + "'start_date': '" + args_dict["start_date"]
                     + "'. Required format: 'yyyy-mm-dd'.")
 
+        # Optional mission end date (for retired satellite missions).
+        mission_end_date = args_dict.get("mission_end_date", None)
+        if isinstance(mission_end_date, str):
+            mission_end_date = mission_end_date.strip()
+            if mission_end_date == "":
+                mission_end_date = None
+            else:
+                try:
+                    mission_end_date = datetime.strptime(
+                        mission_end_date, "%Y-%m-%d").date()
+                except:
+                    raise TypeError("Could not interpret the string passed in "
+                        + "'mission_end_date': '" + mission_end_date
+                        + "'. Required format: 'yyyy-mm-dd'.")
+        elif mission_end_date is not None and type(mission_end_date) is not date:
+            raise TypeError("'mission_end_date' must be a str, datetime.date, "
+                + "or None.")
+
         # Set the attributes from the input dictionary.
         for key, value in args_dict.items():
             # Only set an attribute if it is a required one.
             if key in self._required_args:
                 setattr(self, key, value)
+        self.mission_end_date = mission_end_date
         # Only 'start_date' was in the constructor arguments.
         self.end_date = None
         self.date_list = []
@@ -455,6 +474,7 @@ class Product:
             date_list = []
         if type(date_list) is not list:
             raise TypeError("'date_list' should be a list.")
+        date_list = list(date_list)
         for i in range(len(date_list)):
             if isinstance(date_list[i], date):
                 date_list[i] = date_list[i].strftime("%Y-%m-%d")
@@ -472,6 +492,48 @@ class Product:
         # Update the product attribute.
         self.date_list = date_list
 
+        # Short-circuit if the requested dates fall entirely outside the
+        # product's operational window (avoids unnecessary GEE RPC calls).
+        prod_start = product.start_date
+        prod_end = getattr(product, "mission_end_date", None)
+        prod_end_excl = (
+            (prod_end + timedelta(days=1)) if prod_end is not None else None
+        )
+        no_overlap = (end_date <= prod_start) or (
+            prod_end_excl is not None and start_date >= prod_end_excl
+        )
+        effective_date_list = date_list
+        if not no_overlap and len(date_list) > 0:
+            prod_start_str = prod_start.strftime("%Y-%m-%d")
+            prod_end_str = (
+                prod_end.strftime("%Y-%m-%d") if prod_end is not None else None
+            )
+            effective_date_list = [
+                d for d in date_list
+                if d >= prod_start_str
+                and (prod_end_str is None or d <= prod_end_str)
+            ]
+            if len(effective_date_list) == 0:
+                no_overlap = True
+
+        if no_overlap:
+            self._base_collection = ee.ImageCollection([])
+            self._aoi = aoi
+            self._clip = clip
+            self._mosaicking_needed = False
+            self.available_dates = []
+            self.start_date = start_date
+            self.end_date = end_date
+            self.collection = ee.ImageCollection([])
+            self._optimized = True
+            return
+
+        # Clamp the GEE query window to the product's operational range.
+        query_start = max(start_date, prod_start)
+        query_end = (
+            min(end_date, prod_end_excl) if prod_end_excl is not None else end_date
+        )
+
         # The product code.
         product_code = product.product_code
 
@@ -479,7 +541,7 @@ class Product:
         # insert product and date and time str tags.
         image_collection = ee.ImageCollection(
             product.collection.filterBounds(aoi).filterDate(
-            start_date.strftime("%Y-%m-%d"), end_date.strftime("%Y-%m-%d")
+            query_start.strftime("%Y-%m-%d"), query_end.strftime("%Y-%m-%d")
             ).map(set_prop))
         # If time info is missing in the product, use the pre-defined time.
         if product.fixed_time is not None:
@@ -498,9 +560,9 @@ class Product:
                     "img_datetime", ee.String(image.get("img_date")).cat(
                     " " + fixed_time))))
         # If a list of dates was provided, apply one more filter.
-        if(len(date_list) > 0):
+        if len(effective_date_list) > 0:
             image_collection = ee.ImageCollection(image_collection.filter(
-                ee.Filter.inList("img_date", date_list)))
+                ee.Filter.inList("img_date", effective_date_list)))
 
         # Store pre-mosaicked collection and parameters for batch filtering.
         self._base_collection = image_collection

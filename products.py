@@ -17,7 +17,7 @@ __author__ = "Dhalton Ventura"
 __copyright__ = "Copyright 2026 HidroSat Project"
 __credits__ = ["Dhalton Ventura"]
 __license__ = "MIT"
-__version__ = "2.1.3"
+__version__ = "2.1.4"
 __maintainer__ = "Dhalton Ventura"
 __email__ = "dhalton.ventura@ana.gov.br"
 __status__ = "Beta"
@@ -482,6 +482,7 @@ _product_list = [
         "description": "Landsat 4 surface reflectance provided by the USGS (Collection 2, tiers 1 and 2).",
         "collection": ee.ImageCollection("LANDSAT/LT04/C02/T1_L2").merge(ee.ImageCollection("LANDSAT/LT04/C02/T2_L2")),
         "start_date": "1982-08-22",
+        "mission_end_date": "1993-11-18",
         "fixed_time": "",
         "scale_ref_band": "SR_B3",
         "rough_scale": 30,
@@ -505,6 +506,7 @@ _product_list = [
         "description": "Landsat 5 surface reflectance provided by the USGS (Collection 2, tiers 1 and 2)",
         "collection": ee.ImageCollection("LANDSAT/LT05/C02/T1_L2").merge(ee.ImageCollection("LANDSAT/LT05/C02/T2_L2")),
         "start_date": "1984-03-16",
+        "mission_end_date": "2012-05-05",
         "fixed_time": "",
         "scale_ref_band": "SR_B3",
         "rough_scale": 30,
@@ -528,6 +530,7 @@ _product_list = [
         "description": "Landsat 7 surface reflectance provided by the USGS (Collection 2, tiers 1 and 2).",
         "collection": ee.ImageCollection("LANDSAT/LE07/C02/T1_L2").merge(ee.ImageCollection("LANDSAT/LE07/C02/T2_L2")),
         "start_date": "1999-05-28",
+        "mission_end_date": "2024-01-19",
         "fixed_time": "",
         "scale_ref_band": "SR_B3",
         "rough_scale": 30,

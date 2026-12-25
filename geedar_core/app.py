@@ -6,10 +6,13 @@ import sys
 import os
 import copy
 import json
+import math
 import pickle
+import time
 import pandas
 import numpy as np
 import ee
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from sqlalchemy import text
 
@@ -143,6 +146,12 @@ class GeedarApp:
     # Address (string) of the temporary pickle file where to save the general
     # processing progress.
     _app_cache_file = "proc_dict.pkl"
+
+    # Batching and cache throttling defaults for large input datasets.
+    _buffer_batch_size = 500
+    _buffer_max_workers = 4
+    _cache_save_interval_demands = 100
+    _cache_save_interval_seconds = 60.0
 
     def __init__(self, user_options,
             product_catalog, cloud_algo_catalog, local_algo_catalog,
@@ -813,21 +822,37 @@ class GeedarApp:
                     lambda s: str(station_list.index(s) + 1)).astype(
                     "string")
         else:
-            new_df["station_code"] = df[id_col[0]]
-            # Replace NA, None or "" for the station name (if any) or row numb.
-            for i in new_df.index:
-                code = new_df.loc[i, "station_code"]
-                name = new_df.loc[i, "station_name"]
-                lat = new_df.loc[i, "lat"]
-                long = new_df.loc[i, "long"]
-                if (pandas.isna(code) or code == ""):
-                    if not (pandas.isna(name) or name == ""):
-                        new_df.loc[i, "station_code"] = name
-                    elif (not (pandas.isna(lat) or lat == ""
-                            or pandas.isna(long) or long == "")
-                            and aoi_mode == 0):
-                        new_df.loc[i, "station_code"] = ("[" + str(lat) + ","
-                            + str(long) + "]")
+            new_df["station_code"] = df[id_col[0]].copy()
+            # Replace NA, None or "" with the station name (if any) or coords.
+            code_missing = new_df["station_code"].isna() | (
+                new_df["station_code"] == ""
+            )
+            if code_missing.any():
+                name_valid = new_df["station_name"].notna() & (
+                    new_df["station_name"] != ""
+                )
+                use_name = code_missing & name_valid
+                if use_name.any():
+                    new_df.loc[use_name, "station_code"] = new_df.loc[
+                        use_name, "station_name"
+                    ]
+                still_missing = code_missing & ~use_name
+                if still_missing.any() and aoi_mode == 0:
+                    lat_ok = new_df["lat"].notna() & (
+                        new_df["lat"].astype("string") != ""
+                    )
+                    long_ok = new_df["long"].notna() & (
+                        new_df["long"].astype("string") != ""
+                    )
+                    use_coords = still_missing & lat_ok & long_ok
+                    for i in new_df.index[use_coords]:
+                        new_df.loc[i, "station_code"] = (
+                            "["
+                            + str(new_df.loc[i, "lat"])
+                            + ","
+                            + str(new_df.loc[i, "long"])
+                            + "]"
+                        )
 
         # Fill empty station names.
         new_df["station_name"] = new_df["station_name"].fillna(
@@ -846,36 +871,57 @@ class GeedarApp:
                 if str(c).lower() in demand_cols_dict["end_date"]][0]
             new_df["end_date"] = df[end_date_col]
 
-        # Check date and coordinate formats.
-        for i in new_df.index:
-            # Lat/long.
-            if (pandas.notna(new_df.loc[i, "lat"])
-                    and pandas.notna(new_df.loc[i, "long"])):
-                try:
-                    float(new_df.loc[i, "lat"])
-                    float(new_df.loc[i, "long"])
-                except:
-                    if aoi_mode <= 0:
+        # Check date and coordinate formats (vectorized).
+        both_coords = new_df["lat"].notna() & new_df["long"].notna()
+        if both_coords.any():
+            lat_num = pandas.to_numeric(
+                new_df.loc[both_coords, "lat"], errors="coerce"
+            )
+            long_num = pandas.to_numeric(
+                new_df.loc[both_coords, "long"], errors="coerce"
+            )
+            bad_coords = lat_num.isna() | long_num.isna()
+            if bad_coords.any():
+                bad_coord_idx = lat_num.index[bad_coords]
+                if aoi_mode <= 0:
+                    for i in bad_coord_idx:
                         print("(!) Invalid coordinates in the input file: "
                             + "row #" + str(i) + ".")
-                    new_df.loc[i, "lat"] = pandas.NA
-                    new_df.loc[i, "long"] = pandas.NA
-            # Dates.
-            for date_col in date_cols:
-                date_val = new_df.loc[i, date_col]
-                if str(date_val).replace(" ", "").lower() in ["auto", "",
-                        "nan", "<na>", "nat", "none", "nonetype"]:
-                    if op_mode == 1:
+                new_df.loc[bad_coord_idx, "lat"] = pandas.NA
+                new_df.loc[bad_coord_idx, "long"] = pandas.NA
+
+        missing_date_tokens = [
+            "auto", "", "nan", "<na>", "nat", "none", "nonetype"
+        ]
+        for date_col in date_cols:
+            raw_dates = new_df[date_col]
+            norm_dates = (
+                raw_dates.astype("string")
+                .str.replace(" ", "", regex=False)
+                .str.lower()
+            )
+            is_missing = raw_dates.isna() | norm_dates.isin(missing_date_tokens)
+            if is_missing.any():
+                missing_idx = new_df.index[is_missing]
+                if op_mode == 1:
+                    for i in missing_idx:
                         print("(!) Missing date in the input file: row #"
                             + str(i) + ".")
-                    new_df.loc[i, date_col] = pandas.NA
-                else:
-                    try:
-                        pandas.to_datetime(date_val, format="%Y-%m-%d")
-                    except:
+                new_df.loc[missing_idx, date_col] = pandas.NA
+            check_mask = ~is_missing
+            if check_mask.any():
+                parsed_dates = pandas.to_datetime(
+                    raw_dates.loc[check_mask],
+                    format="%Y-%m-%d",
+                    errors="coerce",
+                )
+                bad_date_mask = parsed_dates.isna()
+                if bad_date_mask.any():
+                    bad_date_idx = parsed_dates.index[bad_date_mask]
+                    for i in bad_date_idx:
                         print("(!) Invalid date in the input file: row #"
                             + str(i) + ".")
-                        new_df.loc[i, date_col] = "invalid"
+                    new_df.loc[bad_date_idx, date_col] = "invalid"
 
         # Fill other demand columns.
         other_demand_cols_dict = {k:v for k,v in user_demand_cols_dict.items()
@@ -916,10 +962,9 @@ class GeedarApp:
         if len(aoi_mode_col) > 0:
             aoi_mode = -1
             new_df["aoi_mode"] = df[aoi_mode_col[0]].copy()
-            # Check aoi values.
-            for i in new_df["aoi_mode"].index:
-                if str(new_df.loc[i, "aoi_mode"]) not in ["0", "1"]:
-                    new_df.loc[i, "aoi_mode"] = pandas.NA
+            # Check aoi values (vectorized).
+            valid_aoi_mode = new_df["aoi_mode"].astype("string").isin(["0", "1"])
+            new_df.loc[~valid_aoi_mode.fillna(False), "aoi_mode"] = pandas.NA
             new_df["aoi_mode"] = new_df["aoi_mode"].astype("Int8")
         else:
             if aoi_mode == -1:
@@ -933,10 +978,11 @@ class GeedarApp:
         if len(radius_col) > 0:
             radius = -1
             new_df["aoi_radius"] = df[radius_col[0]].copy()
-            # Check values.
-            for i in new_df["aoi_radius"].index:
-                if not str(new_df.loc[i, "aoi_radius"]).isnumeric():
-                    new_df.loc[i, "aoi_radius"] = pandas.NA
+            # Check values (vectorized).
+            valid_radius = (
+                new_df["aoi_radius"].astype("string").str.isnumeric()
+            )
+            new_df.loc[~valid_radius.fillna(False), "aoi_radius"] = pandas.NA
             new_df["aoi_radius"] = new_df["aoi_radius"].astype("Int16")
         else:
             new_df["aoi_radius"] = pandas.Series(data=radius, index=df.index,
@@ -944,44 +990,53 @@ class GeedarApp:
         new_df.loc[new_df["aoi_mode"] == 1, "aoi_radius"] = pandas.NA
 
         # Set kml path series.
-        # First, normalize entries.
+        # First, normalize entries (vectorized).
         if len(path_col) > 0 and aoi_mode != 0:
             new_df["kml_path"] = df[path_col[0]].copy().astype("string")
-            # Normalize non-path values.
-            for i in new_df.index:
-                if pandas.isna(new_df.loc[i, "kml_path"]):
-                    new_df.loc[i, "kml_path"] = "auto"
-                elif new_df.loc[i, "kml_path"].replace(" ", "").lower() in [
-                        "auto", "", "nan", "<na>", "nat", "none", "nonetype"]:
-                    new_df.loc[i, "kml_path"] = "auto"
+            norm_kml = (
+                new_df["kml_path"]
+                .str.replace(" ", "", regex=False)
+                .str.lower()
+            )
+            is_auto_kml = new_df["kml_path"].isna() | norm_kml.isin(
+                ["auto", "", "nan", "<na>", "nat", "none", "nonetype"]
+            )
+            new_df.loc[is_auto_kml, "kml_path"] = "auto"
         else:
             new_df["kml_path"] = pandas.Series(data="auto", index=df.index,
                 dtype="string")
             new_df.loc[new_df["aoi_mode"] == 0, "kml_path"] = pandas.NA
-        # Then build paths.
-        for i in [ind for ind in new_df.index
-                if pandas.notna(new_df.loc[ind, "kml_path"])]:
-            if new_df.loc[i, "kml_path"] == "auto":
-                exts = ["kml", "kmz"]
-                names = [str(new_df.loc[i, "station_code"]),
-                    str(new_df.loc[i, "station_name"]),
-                    str(new_df.loc[i, "station_code"])
-                    + " - " + str(new_df.loc[i, "station_name"])]
-                folders = [input_dir, os.path.join(input_dir, "KML"),
-                    os.curdir, os.path.join(os.curdir, "KML")]
-                full_paths = [os.path.join(f, n + "." + e)
-                    for e in exts for n in names for f in folders]
-                for full_path in full_paths:
-                    if is_path_valid(full_path):
-                        if os.path.isfile(full_path):
-                            new_df.loc[i, "kml_path"] = full_path
+        # Then build paths (cached by station code and name).
+        kml_cache = {}
+        auto_kml_idx = new_df.index[new_df["kml_path"] == "auto"]
+        if len(auto_kml_idx) > 0:
+            exts = ["kml", "kmz"]
+            folders = [input_dir, os.path.join(input_dir, "KML"),
+                os.curdir, os.path.join(os.curdir, "KML")]
+            for i in auto_kml_idx:
+                st_code = str(new_df.loc[i, "station_code"])
+                st_name = str(new_df.loc[i, "station_name"])
+                cache_key = (st_code, st_name)
+                if cache_key not in kml_cache:
+                    names = [st_code, st_name, st_code + " - " + st_name]
+                    full_paths = [os.path.join(f, n + "." + e)
+                        for e in exts for n in names for f in folders]
+                    resolved = None
+                    for full_path in full_paths:
+                        if is_path_valid(full_path) and os.path.isfile(
+                            full_path
+                        ):
+                            resolved = full_path
                             break
-                if new_df.loc[i, "kml_path"] == "auto":
+                    kml_cache[cache_key] = resolved
+                resolved = kml_cache[cache_key]
+                if resolved is not None:
+                    new_df.loc[i, "kml_path"] = resolved
+                else:
                     new_df.loc[i, "kml_path"] = pandas.NA
                     print("(!) Could not find external file with the "
                         + "geometry for the station "
-                        + str(new_df.loc[i, "station_code"]) + " (row #"
-                        + str(i) + ").")
+                        + st_code + " (row #" + str(i) + ").")
 
         # Check and fill demand codes.
         # If the user provided demand codes in command line arguments, use
@@ -1110,35 +1165,59 @@ class GeedarApp:
         # Reset the index.
         new_df.reset_index(drop=True, inplace=True)
 
-        # Add the adjacents dates according to the time window.
+        # Add the adjacent dates according to the time window (vectorized).
         nrows = len(new_df)
         if time_window > 0 and op_mode == 1:
             window_size = 1 + (time_window * 2)
-            future_nrows = nrows * window_size
-            tmp_df = pandas.DataFrame(index=range(future_nrows),
-                columns=new_df.columns)
-            row_j = 0
-            for row_i in range(nrows):
-                date_j = (pandas.Timestamp(new_df.loc[row_i, "date"])
-                    - pandas.Timedelta(time_window, "day"))
-                for window_i in range(window_size):
-                    tmp_df.iloc[row_j] = new_df.iloc[row_i]
-                    tmp_df.loc[row_j, "img_date"] = date_j.strftime(
-                        "%Y-%m-%d")
-                    date_j = date_j + pandas.Timedelta(1, "day")
-                    row_j = row_j + 1
-            new_df = tmp_df
-            # Reset the index once more.
-            new_df.reset_index(drop=True, inplace=True)
+            base_dates = pandas.to_datetime(new_df["date"], format="%Y-%m-%d")
+            repeated_dates = base_dates.repeat(window_size).reset_index(
+                drop=True
+            )
+            day_offsets = pandas.to_timedelta(
+                np.tile(np.arange(-time_window, time_window + 1), nrows),
+                unit="D",
+            )
+            new_df = new_df.iloc[
+                np.repeat(np.arange(nrows), window_size)
+            ].reset_index(drop=True)
+            new_df["img_date"] = (
+                (repeated_dates + day_offsets)
+                .dt.strftime("%Y-%m-%d")
+                .astype("string")
+            )
 
-        # Create or validate GeoJSON strings for each station.
+        # Compute station parameter divergence counts once (vectorized).
+        div_cols = ["lat", "long", "aoi_mode", "aoi_radius", "kml_path"]
+        div_nunique = new_df.groupby("station_code", sort=False)[
+            div_cols
+        ].nunique(dropna=True)
+
+        # Create or validate GeoJSON strings for each unique station.
         # Because a complex geometry is described by a very long string, the
-        # string is saved only for the first row of ocurrence of each station.
+        # string is saved only for the first row of occurrence of each station.
         # That avoids producing a too large dataframe.
-        # This loop is also used to warn about the existence of divergences in
-        # the values of a parameter for the same station (aoi, radius...).
-        station_geoms = dict()
-        for i in new_df.index:
+        first_mask = ~new_df["station_code"].duplicated(keep="first")
+        first_indices = new_df.index[first_mask]
+
+        # Precompute point buffers in batches via ee.FeatureCollection.
+        point_specs = []
+        for i in first_indices:
+            if (
+                pandas.isna(new_df.loc[i, "geojson"])
+                and pandas.isna(new_df.loc[i, "kml_path"])
+                and new_df.loc[i, "aoi_mode"] == 0
+            ):
+                point_specs.append((
+                    float(new_df.loc[i, "long"]),
+                    float(new_df.loc[i, "lat"]),
+                    int(new_df.loc[i, "aoi_radius"]),
+                ))
+        buffer_lookup = (
+            self._batch_point_buffers(point_specs) if point_specs else {}
+        )
+
+        resolved_stations = set()
+        for i in first_indices:
             station_code = new_df.loc[i, "station_code"]
             local_aoi_mode = new_df.loc[i, "aoi_mode"]
             local_radius = new_df.loc[i, "aoi_radius"]
@@ -1147,20 +1226,7 @@ class GeedarApp:
             geojson_str = new_df.loc[i, "geojson"]
             geojson = None
 
-            # AoI already defined for this station.
-            if station_code in station_geoms:
-                first_row = station_geoms[station_code]
-                new_df.loc[i, "geojson"] = "idem"
-                if pandas.notna(new_df.loc[first_row, "kml_path"]):
-                    new_df.loc[i, "kml_path"] = "idem"
-                else:
-                    new_df.loc[i, "kml_path"] = pandas.NA
-                cols = ["aoi_mode", "aoi_radius"]
-                for col in cols:
-                    new_df.loc[i, col] = new_df.loc[first_row, col]
-                continue
-
-            # If a GeoJSON string is already in the input data, validated it.
+            # If a GeoJSON string is already in the input data, validate it.
             if pandas.notna(geojson_str):
                 try:
                     geojson = ee.Geometry(json.loads(geojson_str)).getInfo()
@@ -1200,51 +1266,131 @@ class GeedarApp:
 
             # Create geometry from station coordinates.
             elif local_aoi_mode == 0 and geojson is None:
-                try:
-                    if local_radius == 0:
-                        geojson = ee.Geometry.Point(
-                            [float(long), float(lat)]).getInfo()
-                    else:
-                        geojson = ee.Geometry.Point(
-                            [float(long), float(lat)]).buffer(
-                            int(local_radius)).getInfo()
-                except Exception as e:
-                    print(e)
+                key = (float(long), float(lat), int(local_radius))
+                geojson = buffer_lookup.get(key)
+                if geojson is None:
                     raise ValueError("Failed to create geometry for station '"
                         + station_code + "'.")
                 new_df.loc[i, "geojson"] = json.dumps(geojson)
 
-            # If a GeoJSON was obtained, update this temporary dict to avoid
-            # reprocessing the same area of interest.
+            # If a GeoJSON was obtained, warn about parameter divergences.
             if geojson is not None:
-                station_geoms[station_code] = i
-                # Check coordinates.
-                if (len(new_df.loc[new_df["station_code"]
-                        == station_code, "lat"].dropna().unique()) > 1 or
-                        len(new_df.loc[new_df["station_code"]
-                        == station_code, "long"].dropna().unique()) > 1):
+                resolved_stations.add(station_code)
+                counts = div_nunique.loc[station_code]
+                if counts["lat"] > 1 or counts["long"] > 1:
                     print("(!) Not all coordinates are equal for the station "
                         + station_code + ". Only the first will be "
                         + "considered.")
-                if (len(new_df.loc[new_df["station_code"]
-                        == station_code, "aoi_mode"].dropna().unique()) > 1):
+                if counts["aoi_mode"] > 1:
                     print("(!) Not all 'aoi_mode' values are equal for the "
                         + "station " + station_code + ". Only the first will "
                         + "be considered.")
-                if (len(new_df.loc[new_df["station_code"]
-                        == station_code, "aoi_radius"].dropna().unique()) > 1):
+                if counts["aoi_radius"] > 1:
                     print("(!) Not all radius values are equal for the "
                         + "station " + station_code + ". Only the first will "
                         + "be considered.")
-                if (len(new_df.loc[new_df["station_code"]
-                        == station_code, "kml_path"].dropna().unique()) > 1):
+                if counts["kml_path"] > 1:
                     print("(!) Not all path values are equal for the "
                         + "station " + station_code + ". Only the first will "
                         + "be considered.")
 
-        # Enforce dtpyes and store the validated dataframe.
+        # Propagate 'idem' markers and first-row AoI params to duplicate rows.
+        dup_mask = ~first_mask
+        if dup_mask.any() and resolved_stations:
+            dup_resolved_mask = dup_mask & new_df["station_code"].isin(
+                resolved_stations
+            )
+            if dup_resolved_mask.any():
+                first_df = new_df.loc[first_indices].set_index("station_code")
+                dup_codes = new_df.loc[dup_resolved_mask, "station_code"]
+                new_df.loc[dup_resolved_mask, "geojson"] = "idem"
+                dup_has_kml = (
+                    dup_codes.map(first_df["kml_path"].notna()).fillna(False)
+                )
+                kml_vals = pandas.Series(
+                    np.where(dup_has_kml, "idem", None),
+                    index=dup_codes.index,
+                    dtype="string",
+                )
+                new_df.loc[dup_resolved_mask, "kml_path"] = kml_vals
+                new_df.loc[dup_resolved_mask, "aoi_mode"] = (
+                    dup_codes.map(first_df["aoi_mode"]).astype("Int8")
+                )
+                new_df.loc[dup_resolved_mask, "aoi_radius"] = (
+                    dup_codes.map(first_df["aoi_radius"]).astype("Int16")
+                )
+
+        # Enforce dtypes and store the validated dataframe.
         new_df = new_df.astype(new_df_dtypes)
         self._validated_user_df = new_df
+
+    # Creates GeoJSON geometries for unique (lon, lat, radius) tuples in batches.
+    def _batch_point_buffers(self, point_specs):
+        unique_specs = list(dict.fromkeys(point_specs))
+        results = {}
+        to_fetch = []
+        for lon, lat, rad in unique_specs:
+            if rad == 0:
+                results[(lon, lat, rad)] = {
+                    "type": "Point",
+                    "coordinates": [lon, lat],
+                }
+            else:
+                to_fetch.append((lon, lat, rad))
+
+        if not to_fetch:
+            return results
+
+        batch_size = self._buffer_batch_size
+        chunks = [
+            to_fetch[i:i + batch_size]
+            for i in range(0, len(to_fetch), batch_size)
+        ]
+
+        def _fetch_chunk(chunk):
+            try:
+                features = [
+                    ee.Feature(
+                        ee.Geometry.Point([lon, lat]).buffer(rad),
+                        {"_idx": idx},
+                    )
+                    for idx, (lon, lat, rad) in enumerate(chunk)
+                ]
+                fc_info = ee.FeatureCollection(features).getInfo()
+                chunk_result = {}
+                for feat in fc_info.get("features", []):
+                    idx = feat["properties"]["_idx"]
+                    chunk_result[chunk[idx]] = feat["geometry"]
+                if len(chunk_result) != len(chunk):
+                    raise RuntimeError(
+                        "Incomplete batch buffer response from GEE."
+                    )
+                return chunk_result
+            except Exception:
+                # Fallback to individual buffer calls for this chunk.
+                fallback_result = {}
+                for lon, lat, rad in chunk:
+                    try:
+                        fallback_result[(lon, lat, rad)] = (
+                            ee.Geometry.Point([lon, lat]).buffer(rad).getInfo()
+                        )
+                    except Exception as e:
+                        print(e)
+                        raise ValueError(
+                            "Failed to create geometry for coordinates "
+                            + f"[{lon}, {lat}] (radius={rad})."
+                        )
+                return fallback_result
+
+        if len(chunks) == 1:
+            results.update(_fetch_chunk(chunks[0]))
+        else:
+            max_workers = min(self._buffer_max_workers, len(chunks))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                for chunk_result in executor.map(_fetch_chunk, chunks):
+                    results.update(chunk_result)
+
+        return results
 
     # Takes the validated user input and build the demand dataframe.
     def _build_demand_df(self):
@@ -1308,36 +1454,52 @@ class GeedarApp:
             dm_cols = ["product_code", "cloud_algo_code", "local_algo_code",
                 "reducer_code", "aoi_mode", "aoi_radius", "kml_path",
                 "demand_code"]
-            st_series = valid_user_df["station_code"]
-            st_list = list(st_series.unique())
-            demand_series = valid_user_df["demand_code"]
-            demand_code_strs = list(demand_series.unique())
-            row = 0
-            for st_ind in range(len(st_list)):
-                station = st_list[st_ind]
-                st_rows = valid_user_df.loc[st_series == station].index
-                st_row = st_rows[0]
+            st_list = list(valid_user_df["station_code"].unique())
+            demand_code_strs = list(valid_user_df["demand_code"].unique())
+            st_first = (
+                valid_user_df.drop_duplicates(
+                    subset=["station_code"], keep="first"
+                )
+                .set_index("station_code", drop=False)[st_cols]
+                .to_dict(orient="index")
+            )
+            grouped = valid_user_df.groupby(
+                ["station_code", "demand_code"], sort=False
+            )
+            dm_first = (
+                grouped[dm_cols].first().to_dict(orient="index")
+            )
+            dm_dates = grouped["img_date"].agg(
+                lambda s: sorted(set(s))
+            ).to_dict()
+
+            demand_rows = []
+            demand_id = 1
+            for st_ind, station in enumerate(st_list, start=1):
+                st_info = st_first[station]
                 for demand_code_str in demand_code_strs:
-                    dm_rows = valid_user_df.loc[(st_series == station)
-                        & (demand_series == demand_code_str)].index
-                    if len(dm_rows) > 0:
-                        dm_row = dm_rows[0]
-                        date_list = list(set(list(
-                            valid_user_df.loc[dm_rows, "img_date"])))
-                        date_list.sort()
-                        start_date = date_list[0]
-                        end_date = date_list[-1]
-                        demand_df.loc[row, "demand_id"] = row + 1
-                        demand_df.loc[row, "status"] = 1
-                        demand_df.loc[row, "station_id"] = st_ind + 1
-                        demand_df.loc[row, "start_date"] = start_date
-                        demand_df.loc[row, "end_date"] = end_date
-                        demand_df.at[row, "date_list"] = date_list
-                        demand_df.loc[row, st_cols] = valid_user_df.loc[
-                            st_row, st_cols]
-                        demand_df.loc[row, dm_cols] = valid_user_df.loc[
-                            dm_row, dm_cols]
-                        row += 1
+                    key = (station, demand_code_str)
+                    if key not in dm_dates:
+                        continue
+                    date_list = dm_dates[key]
+                    row_dict = {
+                        "demand_id": demand_id,
+                        "status": 1,
+                        "station_id": st_ind,
+                        "start_date": date_list[0],
+                        "end_date": date_list[-1],
+                        "date_list": date_list,
+                        "demand_code": demand_code_str,
+                    }
+                    row_dict.update(st_info)
+                    row_dict.update(dm_first[key])
+                    row_dict["demand_code"] = demand_code_str
+                    demand_rows.append(row_dict)
+                    demand_id += 1
+
+            demand_df = pandas.DataFrame(
+                demand_rows, columns=[*demand_cols_dict, "demand_code"]
+            )
 
         self._demand_df = demand_df
 
@@ -1603,31 +1765,50 @@ class GeedarApp:
             raise ValueError("No valid data demand to be processed.")
         primer_df = self._primer_df.copy()
 
-        # Build the demand dictionary.
+        # Build the demand dictionary lazily (no GEE RPC calls here).
 
-        geom_dict = dict()
+        station_dict = dict()
         demand_dict = dict()
         demand_count = 1
-        for row in demand_df.index:
-            demand_id = int(demand_df.loc[row, "demand_id"])
-            station_code = demand_df.loc[row, "station_code"]
-            station_name = demand_df.loc[row, "station_name"]
-            start_date = demand_df.loc[row, "start_date"]
-            end_date = demand_df.loc[row, "end_date"]
-            date_list = demand_df.loc[row, "date_list"]
-            product_code = int(demand_df.loc[row, "product_code"])
-            cloud_algo_code = int(demand_df.loc[row, "cloud_algo_code"])
-            local_algo_code = int(demand_df.loc[row, "local_algo_code"])
-            reducer_code = int(demand_df.loc[row, "reducer_code"])
-            geojson_str = demand_df.loc[row, "geojson"]
+        auto_save_flag = (op_mode == 3 or self._auto_save)
+        for row in demand_df.itertuples(index=False):
+            demand_id = int(row.demand_id)
+            station_code = row.station_code
+            station_name = row.station_name
+            start_date = row.start_date
+            end_date = row.end_date
+            date_list = row.date_list
+            product_code = int(row.product_code)
+            cloud_algo_code = int(row.cloud_algo_code)
+            local_algo_code = int(row.local_algo_code)
+            reducer_code = int(row.reducer_code)
+            geojson_str = row.geojson
 
-            if station_code not in geom_dict:
+            if station_code not in station_dict:
                 aoi = ee.Geometry(json.loads(geojson_str))
-                geom_dict[station_code] = aoi
-            else:
-                aoi = geom_dict[station_code]
+                st_lat = float(row.lat) if pandas.notna(row.lat) else None
+                st_long = float(row.long) if pandas.notna(row.long) else None
+                if st_lat is None or st_long is None:
+                    st_lat = None
+                    st_long = None
+                st_area = None
+                if (
+                    pandas.notna(row.aoi_mode)
+                    and int(row.aoi_mode) == 0
+                    and pandas.notna(row.aoi_radius)
+                    and float(row.aoi_radius) > 0
+                ):
+                    st_area = math.pi * (float(row.aoi_radius) ** 2)
+                station_dict[station_code] = VirtualStation(
+                    aoi,
+                    station_code,
+                    station_name,
+                    lat=st_lat,
+                    long=st_long,
+                    aoi_area=st_area,
+                )
+            cur_station = station_dict[station_code]
 
-            cur_station = VirtualStation(aoi, station_code, station_name)
             cur_product = product_catalog[product_code]
             cloud_algo = cloud_algo_catalog[cloud_algo_code]
             local_algo = local_algo_catalog[local_algo_code]
@@ -1635,7 +1816,7 @@ class GeedarApp:
             cur_demand = Demand(cur_station, cur_product, cloud_algo, reducer,
                 local_algo, start_date=start_date, end_date=end_date,
                 save_to=save_to, demand_id=demand_id, date_list=date_list,
-                auto_save=(op_mode == 3 or self._auto_save))
+                auto_save=auto_save_flag, lazy_init=True)
 
             demand_dict[demand_count] = {
                 "demand_id": demand_id,
@@ -1709,18 +1890,25 @@ class GeedarApp:
                         self._cache_file = None
                         print("A cache will not be used.")
 
-    # Save _proc_dict to cache.
+    # Save _proc_dict to cache atomically.
     def _update_cache(self):
         cache_file = self._cache_file
 
         if cache_file is not None:
             proc_dict = self._proc_dict
+            tmp_file = cache_file + ".tmp"
             try:
-                with open(cache_file, "wb") as f:
+                with open(tmp_file, "wb") as f:
                     pickle.dump(proc_dict, f)
+                os.replace(tmp_file, cache_file)
             except Exception as e:
                 print(e)
                 print("Cache will not be updated.")
+                try:
+                    if os.path.exists(tmp_file):
+                        os.remove(tmp_file)
+                except OSError:
+                    pass
                 self._cache_file = None
 
     # Rename the cache file, deleting the previous backup (if any).
@@ -1835,9 +2023,15 @@ class GeedarApp:
         else:
             result_df = primer_df.copy()
 
-        stcode_series = result_df.iloc[:,id_col]
-        date_series = result_df["img_date"]
-        demand_series = result_df["demand_code"]
+        # Pre-build O(1) lookup from (station_code, img_date, demand_code) to rows.
+        row_lookup = {}
+        for idx, stc, dt, dmc in zip(
+            result_df.index,
+            result_df.iloc[:, id_col],
+            result_df["img_date"],
+            result_df["demand_code"],
+        ):
+            row_lookup.setdefault((stc, dt, dmc), []).append(idx)
 
         for demand_ind in [*demand_dict]:
             cur_demand = demand_dict[demand_ind]["demand_obj"]
@@ -1856,10 +2050,11 @@ class GeedarApp:
             for source_row in ts_copy.index:
                 cur_date = dt_series[source_row].strftime('%Y-%m-%d')
                 cur_time = dt_series[source_row].strftime('%H:%M')
-                target_row_inds = which((date_series == cur_date)
-                    & (stcode_series == stcode)
-                    & (demand_series == demand_code_str))
-                target_rows = result_df.index[target_row_inds]
+                target_rows = row_lookup.get(
+                    (stcode, cur_date, demand_code_str), ()
+                )
+                if not target_rows:
+                    continue
                 result_df.loc[target_rows, "img_time"] = cur_time
                 for target_row in target_rows:
                     for col in data_cols:
@@ -1894,32 +2089,45 @@ class GeedarApp:
 
         exec_counter = 0
         failed_demands = []
-        for demand_ind in [i for i in [*demand_dict] if i > prev_ind]:
-            demand_id = demand_dict[demand_ind]["demand_id"]
-            cur_demand = demand_dict[demand_ind]["demand_obj"]
-            site_code = cur_demand._virtual_station.station_code
-            site_name = cur_demand._virtual_station.station_name
-            if site_name != "" and site_name != site_code:
-                site_name_str = " (" + site_name + ")"
-            else:
-                site_name_str = ""
-            demand_code_str = cur_demand.get_demand_code(format_as="str")
-            print("\n->> Demand id #" + str(demand_id) + ": " + site_code
-                + site_name_str + ", " + demand_code_str)
-            try:
-                cur_result = cur_demand.execute()
-            except Exception as e:
-                if self._op_mode != 3:
-                    raise
-                failed_demands.append(demand_id)
-                print("Demand id #" + str(demand_id) + " failed: " + str(e)
-                    + " Continuing with the next demand.")
-                continue
-            proc_dict["demand"]["dict"][demand_ind]["result_obj"] = cur_result
-            proc_dict["demand"]["cur_index"] = demand_ind
-            # Update cache.
-            self._update_cache()
-            exec_counter += 1
+        demands_since_cache = 0
+        last_cache_time = time.monotonic()
+        try:
+            for demand_ind in [i for i in [*demand_dict] if i > prev_ind]:
+                demand_id = demand_dict[demand_ind]["demand_id"]
+                cur_demand = demand_dict[demand_ind]["demand_obj"]
+                site_code = cur_demand._virtual_station.station_code
+                site_name = cur_demand._virtual_station.station_name
+                if site_name != "" and site_name != site_code:
+                    site_name_str = " (" + site_name + ")"
+                else:
+                    site_name_str = ""
+                demand_code_str = cur_demand.get_demand_code(format_as="str")
+                print("\n->> Demand id #" + str(demand_id) + ": " + site_code
+                    + site_name_str + ", " + demand_code_str)
+                try:
+                    cur_result = cur_demand.execute()
+                except Exception as e:
+                    if self._op_mode != 3:
+                        raise
+                    failed_demands.append(demand_id)
+                    print("Demand id #" + str(demand_id) + " failed: " + str(e)
+                        + " Continuing with the next demand.")
+                    continue
+                proc_dict["demand"]["dict"][demand_ind]["result_obj"] = cur_result
+                proc_dict["demand"]["cur_index"] = demand_ind
+                exec_counter += 1
+                demands_since_cache += 1
+                now = time.monotonic()
+                if (
+                    demands_since_cache >= self._cache_save_interval_demands
+                    or (now - last_cache_time) >= self._cache_save_interval_seconds
+                ):
+                    self._update_cache()
+                    demands_since_cache = 0
+                    last_cache_time = now
+        finally:
+            if demands_since_cache > 0:
+                self._update_cache()
 
         if exec_counter == 0 and len(failed_demands) == 0:
             print("Nothing to process.")
@@ -1952,20 +2160,57 @@ class GeedarApp:
 
         target_df = source_df.loc[:, base_cols].drop_duplicates(
             subset = ["station_code", "img_date"], ignore_index = True)
-        tmp_df = pandas.DataFrame(columns=new_data_cols)
-        target_df = pandas.concat([target_df, tmp_df])
+        n_target = len(target_df)
+        target_row_map = {
+            (st, dt): pos
+            for pos, (st, dt) in enumerate(
+                zip(target_df["station_code"], target_df["img_date"])
+            )
+        }
 
-        for target_row in target_df.index:
-            station = target_df.at[target_row, "station_code"]
-            img_date = target_df.at[target_row, "img_date"]
-            source_rows = source_df.loc[(source_df["station_code"] == station)
-                & (source_df["img_date"] == img_date)].index
-            for source_row in source_rows:
-                demand_code = source_df.at[source_row, "demand_code"]
-                for col in data_cols:
-                    target_col = str(demand_code) + "_" + col
-                    target_df.at[target_row, target_col] = source_df.at[
-                        source_row, col]
+        is_numeric_col = {
+            col: (
+                pandas.api.types.is_numeric_dtype(source_df[col].dtype)
+                and not pandas.api.types.is_bool_dtype(source_df[col].dtype)
+            )
+            for col in data_cols
+        }
+        new_data = {}
+        for demand_code in demand_codes:
+            dc_prefix = str(demand_code) + "_"
+            for col in data_cols:
+                target_col = dc_prefix + col
+                if is_numeric_col[col]:
+                    new_data[target_col] = np.full(
+                        n_target, np.nan, dtype=np.float64
+                    )
+                else:
+                    new_data[target_col] = [None] * n_target
+
+        src_stations = source_df["station_code"].tolist()
+        src_dates = source_df["img_date"].tolist()
+        src_demands = source_df["demand_code"].tolist()
+        target_positions = [
+            target_row_map.get((st, dt))
+            for st, dt in zip(src_stations, src_dates)
+        ]
+
+        for col in data_cols:
+            col_vals = source_df[col].tolist()
+            numeric = is_numeric_col[col]
+            for t_pos, dc, val in zip(target_positions, src_demands, col_vals):
+                if t_pos is None:
+                    continue
+                if numeric:
+                    if pandas.notna(val):
+                        new_data[str(dc) + "_" + col][t_pos] = val
+                else:
+                    new_data[str(dc) + "_" + col][t_pos] = (
+                        None if (val is pandas.NA) else val
+                    )
+
+        new_cols_df = pandas.DataFrame(new_data, index=target_df.index)
+        target_df = pandas.concat([target_df, new_cols_df], axis=1)
 
         # Drop empty columns.
         return target_df.dropna(axis=1, how='all')
