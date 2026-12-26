@@ -175,6 +175,12 @@ class GeedarApp:
         input_path = options_dict["input"]
         self._set_input_path(input_path)
 
+        # Check early for an interrupted session cache before reading or
+        # validating the input file.
+        if self._try_early_resume():
+            print("Ok. Ready for demand execution.\n")
+            return
+
         print("Analyzing the input data...")
 
         # Load user input data and set/check several parameters on the app
@@ -1828,6 +1834,20 @@ class GeedarApp:
         # Set the _proc_dict attribute.
         df_cols = [*primer_df.columns]
         proc_dict = {
+            "session": {
+                "op_mode": self._op_mode,
+                "aoi_mode": self._aoi_mode,
+                "aoi_radius": self._aoi_radius,
+                "demand_codes": self._demand_codes,
+                "time_window": self._time_window,
+                "input_path": self._input_path,
+                "input_dir": self._input_dir,
+                "input_file": self._input_file,
+                "output_path": self._output_path,
+                "output_dir": self._output_dir,
+                "output_file": self._output_file,
+                "separate_cols": self._separate_cols,
+            },
             "demand": {
                 "df": demand_df,
                 "dict": demand_dict,
@@ -1850,8 +1870,155 @@ class GeedarApp:
         }
         self._proc_dict = proc_dict
 
+    # Rename an obsolete or unusable cache file to '.bak'.
+    def _rename_old_cache(self):
+        cache_file = self._cache_file
+        if not isinstance(cache_file, str):
+            return
+        try:
+            os.replace(cache_file, cache_file + ".bak")
+            print("(The old cache file was renamed to "
+                + cache_file + ".bak and a new one will be "
+                + "created.)")
+        except Exception:
+            self._cache_file = None
+            print("A cache will not be used.")
+
+    # Attempt to resume an interrupted session before reading/validating input.
+    # Returns True if the session was fully restored, False otherwise.
+    def _try_early_resume(self):
+        self._skip_cache_load = False
+        self._legacy_cache_dict = None
+        cache_file = self._cache_file
+        if cache_file is None or not os.path.isfile(cache_file):
+            return False
+
+        try:
+            with open(cache_file, "rb") as f:
+                cache_dict = pickle.load(f)
+        except Exception as e:
+            print(e)
+            print("Failed to load the cache file (" + cache_file + ").")
+            self._rename_old_cache()
+            self._skip_cache_load = True
+            return False
+
+        if cache_dict.get("result", {}).get("finished", True):
+            self._skip_cache_load = True
+            return False
+
+        is_current_mode3 = (
+            self._options_dict["mode"] >= 3
+            or (
+                self._options_dict["mode"] == 0
+                and self._input_path.lower() == "geedar_db"
+            )
+        )
+        session = cache_dict.get("session")
+        is_cached_mode3 = (
+            isinstance(session, dict) and session.get("op_mode", 0) >= 3
+        )
+        if is_current_mode3 or is_cached_mode3:
+            print("(The last database execution was interrupted. It will "
+                + "resume from the latest data saved in the database.)")
+            self._rename_old_cache()
+            self._skip_cache_load = True
+            return False
+
+        required_session_keys = {
+            "op_mode", "aoi_mode", "aoi_radius", "demand_codes",
+            "input_path", "input_dir", "input_file", "output_path",
+        }
+        if (
+            not isinstance(session, dict)
+            or not required_session_keys <= set(session.keys())
+        ):
+            # Legacy cache without session metadata: defer to _load_cache().
+            self._legacy_cache_dict = cache_dict
+            return False
+
+        demand_dict = cache_dict["demand"]["dict"]
+        cur_index = cache_dict["demand"]["cur_index"]
+        total_demands = len(demand_dict)
+        done_demands = sum(1 for i in demand_dict if i <= cur_index)
+        print("Interrupted session found: mode " + str(session["op_mode"])
+            + ", input '" + str(session["input_path"])
+            + "', progress " + str(done_demands) + "/" + str(total_demands)
+            + " demands.")
+
+        saved_input = session["input_path"]
+        if (
+            self._input_path
+            and saved_input
+            and os.path.normcase(os.path.abspath(self._input_path))
+            != os.path.normcase(os.path.abspath(saved_input))
+        ):
+            print("(!) Note: the interrupted session used a different input "
+                + "file ('" + str(saved_input)
+                + "') than the current command ('"
+                + str(self._input_path) + "').")
+
+        r = input("It seems that the last execution was interrupted. "
+            + "Try to resume it? y/[n]: ")
+        if r.strip().lower() != "y":
+            self._rename_old_cache()
+            self._skip_cache_load = True
+            return False
+
+        self._proc_dict = cache_dict
+        self._op_mode = session["op_mode"]
+        self._aoi_mode = session["aoi_mode"]
+        self._aoi_radius = session["aoi_radius"]
+        self._demand_codes = session["demand_codes"]
+        self._time_window = session.get("time_window", 0)
+        self._input_path = session["input_path"]
+        self._input_dir = session["input_dir"]
+        self._input_file = session["input_file"]
+        self._user_df = None
+        self._validated_user_df = None
+        self._geedar_db = None
+        self._demand_df = cache_dict["demand"]["df"]
+        self._primer_df = cache_dict["aux"]["primer_df"]
+
+        if self._options_dict["output"].lower() != "auto":
+            self._set_output_path(self._options_dict["output"])
+        else:
+            self._set_output_path(session["output_path"])
+        self._separate_cols = bool(
+            self._options_dict["separate"]
+            or session.get("separate_cols", False)
+        )
+
+        print("Resumed previous session (" + str(done_demands) + "/"
+            + str(total_demands) + " demands already completed).")
+        return True
+
     # Load cached content (if any).
     def _load_cache(self):
+        if getattr(self, "_skip_cache_load", False):
+            return
+
+        legacy_cache_dict = getattr(self, "_legacy_cache_dict", None)
+        if legacy_cache_dict is not None:
+            self._legacy_cache_dict = None
+            rename_old_file = False
+            if not legacy_cache_dict["result"]["finished"]:
+                if self._op_mode == 3:
+                    print("(The last database execution was "
+                        + "interrupted. It will resume from the "
+                        + "latest data saved in the database.)")
+                    rename_old_file = True
+                else:
+                    r = input("It seems that the last execution was "
+                        + "interrupted. Try to resume it? y/[n]: ")
+                    if r.strip().lower() == "y":
+                        self._proc_dict = legacy_cache_dict
+                    else:
+                        rename_old_file = True
+            if rename_old_file:
+                self._rename_old_cache()
+            return
+
         cache_file = self._cache_file
 
         if cache_file is not None:
@@ -1876,19 +2043,12 @@ class GeedarApp:
                         else:
                             r = input("It seems that the last execution was "
                                 + "interrupted. Try to resume it? y/[n]: ")
-                            if r.lower() == "y":
+                            if r.strip().lower() == "y":
                                 self._proc_dict = cache_dict
                             else:
                                 rename_old_file = True
                 if rename_old_file:
-                    try:
-                        os.replace(cache_file, cache_file + ".bak")
-                        print("(The old cache file was renamed to "
-                            + cache_file + ".bak and a new one will be "
-                            + "created.)")
-                    except:
-                        self._cache_file = None
-                        print("A cache will not be used.")
+                    self._rename_old_cache()
 
     # Save _proc_dict to cache atomically.
     def _update_cache(self):
